@@ -1,0 +1,45 @@
+# Generic kcli cluster configuration for Intel CI.
+# Copy to cluster-config.yaml and replace the Beaker host. Override the
+# network and API IP below if Beaker uses a different libvirt network.
+# OpenShift 4.22 is major.minor; deploy resolves the latest patch in the channel.
+ocp_version: "4.22"
+version_channel: stable
+
+# Provide a pull secret file at this path; CI should mount it from a secret.
+pull_secret_path: "${PULL_SECRET_PATH}"
+
+cluster_name: intel-ci
+# Intel CI cluster domain.
+domain: intel-ci.com
+ctlplanes: 1
+workers: 0
+
+# Example SNO sizing only; adjust for the Beaker machine and intended workload.
+ctlplane:
+  numcpus: 8
+  memory: 32768
+worker:
+  numcpus: 4
+  memory: 16384
+disk_size: 120
+
+# AMD CI README defaults; override if Beaker uses a different network/subnet.
+network: default
+api_ip: "192.168.122.253"
+
+# Set host to the Beaker machine once its access details are known.
+# host: null selects the local kcli host instead.
+remote:
+  host: REPLACE_WITH_BEAKER_HOSTNAME
+  # The current remote setup performs libvirt/system operations and writes
+  # kubeconfig under /root, so this account needs root access (or adapt paths).
+  user: root
+  # Leave unset to use the runtime's default SSH identity/agent.
+  ssh_key_path: null
+  # Optional overrides for libvirt storage setup:
+  # libvirt_pool_path: /var/lib/libvirt/images
+  # min_free_space_gb: 100
+
+# Optional generic PCI passthrough list; leave empty for cluster-only bring-up.
+pci_devices: []
+wait_timeout: 3600
