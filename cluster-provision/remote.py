@@ -8,6 +8,7 @@ Reference: https://kcli.readthedocs.io/en/latest/#prerequisites
 from __future__ import annotations
 
 import os
+import hashlib
 import re
 import shlex
 import subprocess
@@ -286,12 +287,148 @@ def select_storage_mount(host: str, user: str, min_required_gb: float) -> str:
     return target_path
 
 
+def get_remote_home(host: str, user: str) -> str:
+    """Return the home directory recorded for the remote SSH account."""
+    result = ssh_cmd(
+        host, user, f"getent passwd {shlex.quote(user)}", check=False, as_user=True
+    )
+    fields = result.stdout.strip().split(":")
+    if result.returncode != 0 or len(fields) < 6 or not fields[5].startswith("/"):
+        raise DeployError(f"Could not determine the home directory for {user}@{host}")
+    return fields[5]
+
+
+def ensure_remote_libvirt_groups(host: str, user: str) -> None:
+    """Ensure the SSH account can access libvirt's system connection."""
+    if user == "root":
+        return
+
+    groups_result = ssh_cmd(host, user, "id -nG", check=False, as_user=True)
+    if groups_result.returncode != 0:
+        raise DeployError(f"Could not inspect supplementary groups for {user}@{host}")
+    current_groups = set(groups_result.stdout.split())
+    missing = {"qemu", "libvirt"} - current_groups
+    if not missing:
+        return
+
+    missing_groups = []
+    for group in sorted(missing):
+        check = ssh_cmd(host, user, f"getent group {shlex.quote(group)}", check=False, as_user=True)
+        if check.returncode != 0:
+            missing_groups.append(group)
+    if missing_groups:
+        raise DeployError(
+            "Remote libvirt group(s) are missing: " + ", ".join(missing_groups)
+            + ". Install/configure libvirt groups on the host first."
+        )
+
+    group_list = ",".join(sorted(missing))
+    print(f"  Adding {user} to remote libvirt group(s): {group_list} (persistent host change).")
+    result = ssh_cmd(
+        host, user,
+        f"usermod -aG {shlex.quote(group_list)} {shlex.quote(user)}",
+        check=False,
+    )
+    if result.returncode != 0:
+        raise DeployError(
+            f"Could not add {user} to {group_list}; verify remote.sudo is enabled "
+            f"and the account can run sudo -n. {result.stderr.strip()}"
+        )
+
+    # OpenSSH may keep an old ControlMaster with stale supplementary groups.
+    _ssh_mod.close_ssh_multiplexing(host, user)
+    updated = ssh_cmd(host, user, "id -nG", check=False, as_user=True)
+    if updated.returncode != 0 or not {"qemu", "libvirt"}.issubset(updated.stdout.split()):
+        raise DeployError(
+            f"{user} was added to libvirt groups, but the new membership is not visible. "
+            "Reconnect to the host and retry."
+        )
+
+
+def ensure_remote_oc(host: str, user: str, prepare_host: bool) -> str:
+    """Ensure oc is available and return its absolute remote path."""
+    if prepare_host:
+        result = ssh_cmd(host, user, "command -v oc", check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip().splitlines()[0]
+        print("  Installing oc client in /usr/local/bin...")
+        ssh_cmd(
+            host, user,
+            "curl -sL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz | tar xzf - -C /usr/local/bin oc kubectl",
+        )
+        return "/usr/local/bin/oc"
+
+    home = get_remote_home(host, user)
+    oc_path = f"{home}/.local/bin/oc"
+    check = ssh_cmd(
+        host, user, f"test -x {shlex.quote(oc_path)}", check=False, as_user=True
+    )
+    if check.returncode == 0:
+        return oc_path
+
+    print(f"  Installing oc client for {user} in {home}/.local/bin...")
+    install = (
+        f"mkdir -p {shlex.quote(home + '/.local/bin')} && "
+        "curl -fsSL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz "
+        f"| tar xzf - -C {shlex.quote(home + '/.local/bin')} oc kubectl"
+    )
+    result = ssh_cmd(host, user, install, check=False, as_user=True, timeout=300)
+    if result.returncode != 0:
+        raise DeployError(f"Could not install oc for {user}@{host}: {result.stderr.strip()}")
+    return oc_path
+
+
+def _validate_prepared_libvirt_host(
+    host: str, user: str, min_free_space_gb: float, expected_pool_path: Optional[str] = None
+) -> str:
+    """Validate existing libvirt prerequisites without changing host services."""
+    virsh = ssh_cmd(host, user, "command -v virsh", check=False)
+    if virsh.returncode != 0:
+        raise DeployError("remote.prepare_host is false, but virsh is not installed on the host")
+
+    ensure_remote_libvirt_groups(host, user)
+
+    network = ssh_cmd(host, user, "virsh -c qemu:///system net-info default", check=False)
+    if network.returncode != 0 or not re.search(r"^Active:\s+yes\s*$", network.stdout, re.M):
+        raise DeployError(
+            "The libvirt 'default' network must already exist and be active when "
+            "remote.prepare_host is false."
+        )
+
+    pool = ssh_cmd(host, user, "virsh -c qemu:///system pool-info default", check=False)
+    if pool.returncode != 0 or not re.search(r"^State:\s+running\s*$", pool.stdout, re.M):
+        raise DeployError(
+            "The libvirt 'default' storage pool must already exist and be active "
+            "when remote.prepare_host is false."
+        )
+    dumpxml = ssh_cmd(host, user, "virsh -c qemu:///system pool-dumpxml default", check=False)
+    match = re.search(r"<path>(.*?)</path>", dumpxml.stdout)
+    if dumpxml.returncode != 0 or not match:
+        raise DeployError("Could not read the path for libvirt's default storage pool")
+    path = match.group(1).rstrip("/")
+    if expected_pool_path and path != expected_pool_path.rstrip("/"):
+        raise DeployError(
+            f"The existing default storage pool uses {path}, but remote.libvirt_pool_path "
+            f"requests {expected_pool_path}. Set prepare_host: true to reconfigure it, "
+            "or remove the override to preserve the existing pool."
+        )
+    free_gb = _get_free_space_gb(host, user, path)
+    if free_gb < min_free_space_gb:
+        raise DeployError(
+            f"The existing libvirt storage pool at {path} has {free_gb:.0f}GB free; "
+            f"at least {min_free_space_gb:.0f}GB is required."
+        )
+    print(f"  Existing default network and storage pool verified ({free_gb:.0f}GB free).")
+    return path
+
+
 def setup_remote_libvirt(
     host: str,
     user: str,
     libvirt_pool_path: Optional[str] = None,
     min_free_space_gb: float = DEFAULT_MIN_FREE_SPACE_GB,
-) -> None:
+    prepare_host: bool = True,
+) -> str:
     """
     Set up libvirt and prerequisites on the remote host.
     This is idempotent - safe to run multiple times.
@@ -331,6 +468,15 @@ def setup_remote_libvirt(
         raise DeployError(error_details)
     print("  SSH connection verified.")
 
+    if not prepare_host:
+        print("  Validating existing libvirt setup without changing host services...")
+        _validate_prepared_libvirt_host(
+            host, user, min_free_space_gb, expected_pool_path=libvirt_pool_path
+        )
+        oc_path = ensure_remote_oc(host, user, prepare_host=False)
+        print(f"Remote host {host} is ready (existing setup preserved).")
+        return oc_path
+
     # Check if libvirt is installed
     result = ssh_cmd(host, user, "command -v virsh", check=False)
     if result.returncode != 0:
@@ -353,12 +499,13 @@ def setup_remote_libvirt(
         else:
             raise DeployError("No supported package manager found on remote host (dnf/yum/apt-get)")
 
-        # Add user to libvirt group and enable service
-        ssh_cmd(host, user, "usermod -aG qemu,libvirt $(id -un)", check=False)
+        # Enable libvirt before checking supplementary group membership.
         ssh_cmd(host, user, "systemctl enable --now libvirtd")
         print("  libvirt installed successfully.")
     else:
         print("  libvirt is already installed.")
+
+    ensure_remote_libvirt_groups(host, user)
 
     # Fix the system.token permission issue
     print("  Fixing libvirt token permissions...")
@@ -530,19 +677,11 @@ def setup_remote_libvirt(
     if result.returncode != 0:
         raise DeployError("libvirt is not working on the remote host after setup")
 
-    # Install oc client
+    # Install oc client and report the path used by the deploy workflow.
     print("  Ensuring oc client is installed...")
-    oc_check = ssh_cmd(host, user, "command -v oc", check=False)
-    if oc_check.returncode != 0:
-        ssh_cmd(
-            host, user,
-            "curl -sL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz | tar xzf - -C /usr/local/bin oc kubectl"
-        )
-        print("  oc client installed.")
-    else:
-        print("  oc client already installed.")
-
+    oc_path = ensure_remote_oc(host, user, prepare_host=True)
     print(f"Remote host {host} setup complete!")
+    return oc_path
 
 
 def get_kcli_client_name(host: str) -> str:
@@ -587,82 +726,29 @@ def _create_ssh_config(host: str, user: str, key_path: str) -> None:
 
 
 def _create_ssh_wrapper(key_path: str) -> None:
-    """
-    Setup SSH agent with the key for kcli.
-    kcli uses libssh which respects SSH_AUTH_SOCK from ssh-agent.
-    Also creates public key file which kcli needs for VM injection.
-    """
-    # Ensure ~/.ssh directory exists
-    ssh_dir = Path.home() / ".ssh"
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
+    """Load the configured private key into ssh-agent for kcli host access."""
+    key_file = Path(key_path).expanduser()
+    if not key_file.is_file():
+        raise DeployError(f"Configured SSH private key not found: {key_file}")
 
-    # Copy private key to ~/.ssh/id_rsa (kcli looks for keys in standard location)
-    default_key = ssh_dir / "id_rsa"
-    key_content = Path(key_path).read_bytes()
-    default_key.write_bytes(key_content)
-    default_key.chmod(0o600)
-    print(f"  Copied SSH key to {default_key}")
-
-    # Generate public key from private key (kcli needs this for VM injection)
-    pub_key = ssh_dir / "id_rsa.pub"
-    if not pub_key.exists():
-        print(f"  Generating public key: {pub_key}")
-        result = subprocess.run(
-            ["ssh-keygen", "-y", "-f", str(default_key)],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        pub_key.write_text(result.stdout)
-        pub_key.chmod(0o644)
-        print(f"    ✓ Public key generated")
-
-    # Start ssh-agent if not already running
     if not os.environ.get("SSH_AUTH_SOCK"):
         print("  Starting ssh-agent...")
-        result = subprocess.run(
-            ["ssh-agent", "-s"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        # Parse and set environment variables from ssh-agent output
-        # Output format: SSH_AUTH_SOCK=/tmp/ssh-xxx/agent.123; export SSH_AUTH_SOCK;
-        for line in result.stdout.split('\n'):
-            if '=' in line and not line.startswith('echo'):
-                # Extract variable assignment
-                var_assignment = line.split(';')[0].strip()
-                if '=' in var_assignment:
-                    key, value = var_assignment.split('=', 1)
-                    key = key.strip()
-                    value = value.strip()
-                    os.environ[key] = value
-                    print(f"    Set {key}")
+        result = subprocess.run(["ssh-agent", "-s"], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise DeployError(f"Could not start ssh-agent: {result.stderr.strip()}")
+        for line in result.stdout.split("\n"):
+            if "=" in line and not line.startswith("echo"):
+                assignment = line.split(";")[0].strip()
+                if "=" in assignment:
+                    key, value = assignment.split("=", 1)
+                    os.environ[key.strip()] = value.strip()
     else:
         print(f"  Using existing ssh-agent: {os.environ['SSH_AUTH_SOCK']}")
 
-    # Add the SSH key to ssh-agent
-    print(f"  Adding SSH key to ssh-agent")
-    result = subprocess.run(
-        ["ssh-add", str(default_key)],
-        capture_output=True,
-        text=True,
-        check=True
-    )
-    if result.returncode == 0:
-        print(f"    ✓ SSH key added to agent")
-
-    # List keys in agent for verification
-    result = subprocess.run(
-        ["ssh-add", "-l"],
-        capture_output=True,
-        text=True,
-        check=False
-    )
-    if result.returncode == 0 and result.stdout:
-        print(f"    Keys in agent: {len(result.stdout.splitlines())}")
-
-
+    result = subprocess.run(["ssh-add", str(key_file)], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise DeployError(f"Could not add configured SSH key to ssh-agent: {result.stderr.strip()}")
+    print("  ✓ SSH key added to agent")
 def configure_kcli_remote_client(host: str, user: str) -> str:
     """
     Configure kcli to connect to the remote host.
@@ -685,6 +771,15 @@ def configure_kcli_remote_client(host: str, user: str) -> str:
     config = {}
     if config_file.exists():
         config = yaml.safe_load(config_file.read_text()) or {}
+
+    # kcli requires a default section when multiple clients exist.
+    default_section = config.get("default")
+    if default_section is None:
+        config["default"] = {"client": client_name}
+    elif not isinstance(default_section, dict):
+        raise DeployError("~/.kcli/config.yml 'default' section must be a mapping")
+    else:
+        default_section.setdefault("client", client_name)
 
     # Remove existing client entry if present
     config.pop(client_name, None)
@@ -746,13 +841,12 @@ def setup_remote_cluster_access(
     cluster_name: str,
     api_ip: str,
     domain: str,
-) -> None:
-    """
-    Set up the remote host for cluster access (copy kubeconfig, add hosts entry).
-    """
-    kubeconfig_path = Path.home() / ".kcli" / "clusters" / cluster_name / "auth" / "kubeconfig"
+) -> str:
+    """Copy cluster access files to the remote SSH user's private home directory."""
+    auth_dir = Path.home() / ".kcli" / "clusters" / cluster_name / "auth"
+    kubeconfig_path = auth_dir / "kubeconfig"
+    password_file = auth_dir / "kubeadmin-password"
 
-    # Wait for kubeconfig to be generated
     timeout = 120
     start = time.time()
     while not kubeconfig_path.exists():
@@ -761,17 +855,121 @@ def setup_remote_cluster_access(
         print(f"  Waiting for kubeconfig... ({int(time.time() - start)}s)")
         time.sleep(5)
 
-    # Copy kubeconfig to remote
-    scp_cmd(str(kubeconfig_path), f"{user}@{host}:/root/kubeconfig")
+    if user == "root":
+        remote_kubeconfig = "/root/kubeconfig"
+    else:
+        remote_home = get_remote_home(host, user)
+        remote_kubeconfig = f"{remote_home}/.kube/intel-ci/kubeconfig"
+        remote_auth_dir = str(Path(remote_kubeconfig).parent)
+        ssh_cmd(
+            host, user,
+            f"mkdir -p {shlex.quote(remote_auth_dir)} && chmod 700 {shlex.quote(remote_auth_dir)}",
+            as_user=True,
+        )
 
-    # Add hosts entry on remote
+    scp_cmd(str(kubeconfig_path), f"{user}@{host}:{remote_kubeconfig}")
+    ssh_cmd(
+        host, user, f"chmod 600 {shlex.quote(remote_kubeconfig)}", as_user=True
+    )
+
+    remote_password_file = str(Path(remote_kubeconfig).parent / "kubeadmin-password")
+    if password_file.is_file():
+        scp_cmd(str(password_file), f"{user}@{host}:{remote_password_file}")
+        ssh_cmd(
+            host, user, f"chmod 600 {shlex.quote(remote_password_file)}", as_user=True
+        )
+        print(f"  Kubeadmin password file copied to {remote_password_file} on {host} (mode 600).")
+    else:
+        print("  Kubeadmin password file was not produced; no remote copy was made.")
+
     api_hostname = f"api.{cluster_name}.{domain}"
+    hosts_line = f"{api_ip} {api_hostname}"
     ssh_cmd(
         host, user,
-        f"grep -q '{api_hostname}' /etc/hosts || echo '{api_ip} {api_hostname}' >> /etc/hosts",
-        check=False
+        f"grep -Fq -- {shlex.quote(api_hostname)} /etc/hosts || "
+        f"printf '%s\n' {shlex.quote(hosts_line)} >> /etc/hosts",
+        check=False,
     )
-    print(f"  Remote host configured for cluster access.")
+    print(f"  Remote host configured for cluster access ({remote_kubeconfig}).")
+    return remote_kubeconfig
+
+
+def cleanup_remote_cluster_access(
+    host: str,
+    user: str,
+    cluster_name: str,
+    *,
+    ssh_key: Optional[str] = None,
+    cleanup_ssh_key: bool = False,
+) -> None:
+    """Remove a deleted cluster's remote access files and optional CI key copy."""
+    if ssh_key:
+        set_ssh_key_path(ssh_key)
+
+    if user == "root":
+        remote_home = "/root"
+        remote_kubeconfig = "/root/kubeconfig"
+    else:
+        remote_home = get_remote_home(host, user)
+        remote_kubeconfig = f"{remote_home}/.kube/intel-ci/kubeconfig"
+    remote_password_file = str(Path(remote_kubeconfig).parent / "kubeadmin-password")
+
+    result = ssh_cmd(
+        host,
+        user,
+        f"rm -f {shlex.quote(remote_kubeconfig)} {shlex.quote(remote_password_file)}",
+        check=False,
+        as_user=True,
+    )
+    if result.returncode != 0:
+        raise DeployError(
+            f"Could not remove the remote kubeconfig for cluster {cluster_name}: "
+            f"{result.stderr or result.stdout}"
+        )
+
+    if not cleanup_ssh_key or not ssh_key:
+        return
+
+    local_key = Path(ssh_key).expanduser()
+    if not local_key.is_file():
+        raise DeployError(f"SSH key needed for remote cleanup is missing: {local_key}")
+    remote_key = f"{remote_home}/.ssh/{local_key.name}"
+    exists = ssh_cmd(
+        host,
+        user,
+        f"test -f {shlex.quote(remote_key)}",
+        check=False,
+        as_user=True,
+    )
+    if exists.returncode != 0:
+        return
+
+    local_digest = hashlib.sha256(local_key.read_bytes()).hexdigest()
+    remote_result = ssh_cmd(
+        host,
+        user,
+        f"sha256sum {shlex.quote(remote_key)}",
+        check=False,
+        as_user=True,
+    )
+    remote_fields = remote_result.stdout.split()
+    if remote_result.returncode != 0 or not remote_fields or remote_fields[0] != local_digest:
+        raise DeployError(
+            f"Remote SSH key at {remote_key} does not match this job's key; left it untouched."
+        )
+
+    result = ssh_cmd(
+        host,
+        user,
+        f"rm -f {shlex.quote(remote_key)} {shlex.quote(remote_key + '.pub')}",
+        check=False,
+        as_user=True,
+    )
+    if result.returncode != 0:
+        raise DeployError(
+            f"Could not remove the temporary remote SSH key at {remote_key}: "
+            f"{result.stderr or result.stdout}"
+        )
 
 
 def wait_for_cluster_ready(
@@ -779,6 +977,8 @@ def wait_for_cluster_ready(
     user: str,
     api_ip: str,
     timeout: int = 3600,
+    kubeconfig_path: str = "/root/kubeconfig",
+    oc_path: str = "oc",
 ) -> bool:
     """
     Wait for the cluster to be ready by checking via the remote host.
@@ -810,8 +1010,8 @@ def wait_for_cluster_ready(
         # Complex jsonpath doesn't work well over SSH, so we parse the table output
         cv_result = ssh_cmd(
             host, user,
-            "export KUBECONFIG=/root/kubeconfig; "
-            "oc get clusterversion version --no-headers 2>/dev/null || echo ''",
+            f"export KUBECONFIG={shlex.quote(kubeconfig_path)}; "
+            f"{shlex.quote(oc_path)} get clusterversion version --no-headers 2>/dev/null || echo ''",
             check=False
         ).stdout.strip()
 
@@ -834,7 +1034,8 @@ def wait_for_cluster_ready(
         # Show current status
         node_status = ssh_cmd(
             host, user,
-            "export KUBECONFIG=/root/kubeconfig; oc get nodes --no-headers 2>/dev/null | head -1",
+            f"export KUBECONFIG={shlex.quote(kubeconfig_path)}; "
+            f"{shlex.quote(oc_path)} get nodes --no-headers 2>/dev/null | head -1",
             check=False
         ).stdout.strip()
 
@@ -845,14 +1046,16 @@ def wait_for_cluster_ready(
         time.sleep(30)
 
 
-def get_cluster_status(host: str, user: str) -> str:
+def get_cluster_status(
+    host: str, user: str, kubeconfig_path: str = "/root/kubeconfig", oc_path: str = "oc"
+) -> str:
     """Get the current cluster status from the remote host."""
     result = ssh_cmd(
         host, user,
-        "export KUBECONFIG=/root/kubeconfig; "
-        "oc get clusterversion 2>/dev/null; echo ''; "
-        "oc get nodes 2>/dev/null; echo ''; "
-        "oc get co 2>/dev/null | head -20",
+        f"export KUBECONFIG={shlex.quote(kubeconfig_path)}; "
+        f"{shlex.quote(oc_path)} get clusterversion 2>/dev/null; echo ''; "
+        f"{shlex.quote(oc_path)} get nodes 2>/dev/null; echo ''; "
+        f"{shlex.quote(oc_path)} get co 2>/dev/null | head -20",
         check=False
     )
     return result.stdout
@@ -865,14 +1068,20 @@ def print_access_instructions(
     api_ip: str,
     domain: str,
     kcli_client: str,
+    remote_kubeconfig: str = "/root/kubeconfig",
+    oc_path: str = "oc",
 ) -> None:
     """Print instructions for accessing the cluster."""
     kubeconfig_path = Path.home() / ".kcli" / "clusters" / cluster_name / "auth"
     password_file = kubeconfig_path / "kubeadmin-password"
-
-    password = "see kubeadmin-password file"
-    if password_file.exists():
-        password = password_file.read_text().strip()
+    remote_password_file = Path(remote_kubeconfig).parent / "kubeadmin-password"
+    if password_file.is_file():
+        password_instructions = (
+            f"Kubeadmin password file (contents not printed): {remote_password_file} on {host}\n"
+            f"  Retrieve for manual debugging: ssh {user}@{host} 'cat {remote_password_file}'"
+        )
+    else:
+        password_instructions = "Kubeadmin password file was not produced."
 
     print(f"""
 {'='*60}
@@ -880,11 +1089,11 @@ ACCESS INSTRUCTIONS
 {'='*60}
 
 Kubeconfig (local): {kubeconfig_path / 'kubeconfig'}
-Kubeconfig (remote): /root/kubeconfig on {host}
-Kubeadmin password: {password}
+Kubeconfig (remote): {remote_kubeconfig} on {host}
+{password_instructions}
 
 To run oc commands via remote host:
-  ssh {user}@{host} 'export KUBECONFIG=/root/kubeconfig; oc get nodes'
+  ssh {user}@{host} 'export KUBECONFIG={remote_kubeconfig}; {oc_path} get nodes'
 
 To access from your local machine, set up an SSH tunnel:
   ssh -L 6443:{api_ip}:6443 -L 443:{api_ip}:443 {user}@{host} -N &

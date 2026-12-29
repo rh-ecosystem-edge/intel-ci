@@ -1,6 +1,6 @@
 # Generic kcli cluster configuration for Intel CI.
-# Copy to cluster-config.yaml and replace the Beaker host. Override the
-# network and API IP below if Beaker uses a different libvirt network.
+# Copy to cluster-config.yaml and provide the pull secret and SSH key paths.
+# This example targets b70, which has a preconfigured default libvirt network and storage pool.
 # OpenShift 4.22 is major.minor; deploy resolves the latest patch in the channel.
 ocp_version: "4.22"
 version_channel: stable
@@ -23,23 +23,27 @@ worker:
   memory: 16384
 disk_size: 120
 
-# AMD CI README defaults; override if Beaker uses a different network/subnet.
+# Beaker default libvirt NAT network. Reserve .253 outside its DHCP pool before use.
 network: default
 api_ip: "192.168.122.253"
 
-# Set host to the Beaker machine once its access details are known.
-# host: null selects the local kcli host instead.
+# This PoC targets b70. Set host: null for local kcli.
 remote:
-  host: REPLACE_WITH_BEAKER_HOSTNAME
-  # The current remote setup performs libvirt/system operations and writes
-  # kubeconfig under /root, so this account needs root access (or adapt paths).
-  user: root
-  # Leave unset to use the runtime's default SSH identity/agent.
-  ssh_key_path: null
+  host: intel-arc-pro-b70.khw.eng.rdu2.dc.redhat.com
+  # Use the Beaker account; sudo handles host-level operations.
+  user: eylevy
+  sudo: true
+  # The default libvirt network and storage pool are already configured.
+  prepare_host: false
+  # Set true only for a dedicated CI key that should be removed after deletion.
+  cleanup_ssh_key: false
+  # Export SSH_KEY_PATH to the local private key path before running.
+  ssh_key_path: "${SSH_KEY_PATH}"
   # Optional overrides for libvirt storage setup:
   # libvirt_pool_path: /var/lib/libvirt/images
   # min_free_space_gb: 100
 
-# Optional generic PCI passthrough list; leave empty for cluster-only bring-up.
-pci_devices: []
+# B70 host PF used by the validated GPU PoC. Set [] for cluster-only bring-up.
+pci_devices:
+  - "0000:54:00.0"
 wait_timeout: 3600

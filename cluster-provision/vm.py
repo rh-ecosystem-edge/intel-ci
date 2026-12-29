@@ -101,6 +101,7 @@ def fix_container_storage(
     user: str,
     cluster_name: str,
     ctlplanes: int,
+    install_tools: bool = True,
 ) -> None:
     """Wipe pre-baked container storage on RHCOS VMs via guestfish.
 
@@ -111,6 +112,9 @@ def fix_container_storage(
 
     r = ssh_cmd(host, user, "command -v guestfish", check=False)
     if r.returncode != 0:
+        if not install_tools:
+            print("  guestfish is not installed; skipping storage cleanup without changing host packages.")
+            return
         print("  Installing libguestfs-tools on remote host...")
         ssh_cmd(host, user, "dnf -y install libguestfs-tools-c", check=False, timeout=300)
 

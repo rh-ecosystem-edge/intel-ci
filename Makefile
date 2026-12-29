@@ -1,28 +1,10 @@
 .DEFAULT_GOAL := help
 
-.PHONY: test cluster-deploy cluster-stop cluster-delete help
-# Enable these when Intel GPU/operator flows are implemented:
-# .PHONY: test-gpu cluster-operators cluster-cleanup must-gather
+.PHONY: test cluster-deploy cluster-stop cluster-delete cluster-operators test-gpu must-gather help
 
 # Run Intel CI tests (currently the placeholder test)
 test:
 	./test-dummy.sh
-
-# Future Python unit-test target, adapted from AMD CI once Intel test modules exist:
-# test:
-#	@status=0; \
-#	PYTHONPATH=. python3 -m unittest discover -s tests/common -v || status=1; \
-#	PYTHONPATH=. python3 -m unittest discover -s tests/gpu_operator_versions -v || status=1; \
-#	exit $$status
-
-# Future GPU verification target. Add the Intel test path and CLI command when implemented.
-# For local clusters, use the local KUBECONFIG; for remote clusters, pass CONFIG_FILE_PATH.
-# test-gpu:
-# ifdef CONFIG_FILE_PATH
-#	python3 cluster-provision/main.py --config $(CONFIG_FILE_PATH) test-gpu
-# else
-#	PYTHONPATH=. python3 -m pytest tests/intel_gpu/ -v
-# endif
 
 # ============================================
 # OpenShift Cluster Provisioner
@@ -62,24 +44,21 @@ ifndef CONFIG_FILE_PATH
 endif
 	python3 cluster-provision/main.py --config $(CONFIG_FILE_PATH) delete
 
-# Future Intel operator targets. Keep disabled until matching CLI handlers exist.
-# cluster-operators:
-# ifndef CONFIG_FILE_PATH
-#	$(error CONFIG_FILE_PATH is required. Usage: make cluster-operators CONFIG_FILE_PATH=cluster-config.yaml)
-# endif
-#	python3 cluster-provision/main.py --config $(CONFIG_FILE_PATH) operators
+# Install cert-manager and Intel GPU DRA components before every GPU e2e run.
+cluster-operators:
+	bash e2e/install-gpu-operator.sh
 
-# cluster-cleanup:
-# ifndef CONFIG_FILE_PATH
-#	$(error CONFIG_FILE_PATH is required. Usage: make cluster-cleanup CONFIG_FILE_PATH=cluster-config.yaml)
-# endif
-#	python3 cluster-provision/main.py --config $(CONFIG_FILE_PATH) cleanup
+# Run the GPU workload and expected no-claim control. The workload validates GPU access.
+test-gpu:
+	bash e2e/test-gpu-dra.sh
 
-# must-gather:
-# ifndef CONFIG_FILE_PATH
-#	$(error CONFIG_FILE_PATH is required. Usage: make must-gather CONFIG_FILE_PATH=cluster-config.yaml)
-# endif
-#	python3 cluster-provision/main.py --config $(CONFIG_FILE_PATH) must-gather
+# Save cluster, operator, event, and workload diagnostics. Set MUST_GATHER=1 to add must-gather.
+must-gather:
+ifeq ($(MUST_GATHER),1)
+	bash ci/collect-diagnostics.sh --must-gather
+else
+	bash ci/collect-diagnostics.sh
+endif
 
 help:
 	@echo "Intel CI Cluster Provisioner"
@@ -91,4 +70,7 @@ help:
 	@echo "  make cluster-deploy CONFIG_FILE_PATH=<path>   Deploy the cluster"
 	@echo "  make cluster-stop CONFIG_FILE_PATH=<path>     Stop remote cluster VMs and preserve disks"
 	@echo "  make cluster-delete CONFIG_FILE_PATH=<path>   Delete the cluster"
+	@echo "  make cluster-operators                        Install cert-manager and Intel GPU DRA components"
+	@echo "  make test-gpu                                 Run GPU workload and no-claim checks"
+	@echo "  make must-gather [MUST_GATHER=1]              Save diagnostics (optionally OpenShift must-gather)"
 	@echo "  make help                                      Show this help"

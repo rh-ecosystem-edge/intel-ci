@@ -31,6 +31,13 @@ SSH_BASE_OPTS = (
 
 # Module-level SSH key path (set via set_ssh_key_path)
 ssh_key_path: Optional[str] = None
+remote_sudo_enabled = False
+
+
+def set_remote_sudo(enabled: bool) -> None:
+    """Enable non-interactive sudo for remote shell commands."""
+    global remote_sudo_enabled
+    remote_sudo_enabled = enabled
 
 
 def set_ssh_key_path(key_path: Optional[str]) -> None:
@@ -67,9 +74,17 @@ def ssh_cmd(
     command: str,
     check: bool = True,
     timeout: int = 300,
+    as_user: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Execute a command on the remote host via SSH."""
+    """Execute a command on the remote host via SSH.
+
+    When sudo mode is enabled, shell commands run as root unless ``as_user``
+    is set. Use ``as_user`` for operations that must create or inspect files
+    owned by the configured SSH account.
+    """
     ssh_opts = get_ssh_opts()
+    if remote_sudo_enabled and user != "root" and not as_user:
+        command = f"sudo -n -- sh -c {shlex.quote(command)}"
     full_cmd = f"ssh {ssh_opts} {user}@{host} {shlex.quote(command)}"
     try:
         return subprocess.run(

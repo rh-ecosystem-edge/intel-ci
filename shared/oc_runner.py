@@ -8,6 +8,7 @@ RemoteOcRunner runs oc on a remote host via SSH (scp + ssh).
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import tempfile
 import uuid
@@ -87,10 +88,12 @@ class RemoteOcRunner(OcRunner):
         host: str,
         user: str,
         remote_kubeconfig: str,
+        remote_oc_path: str = "oc",
     ) -> None:
         self.host = host
         self.user = user
         self.remote_kubeconfig = remote_kubeconfig
+        self.remote_oc_path = remote_oc_path
 
     def shell_quote(self, s: str) -> str:
         return "'" + s.replace("'", "'\"'\"'") + "'"
@@ -101,8 +104,8 @@ class RemoteOcRunner(OcRunner):
         timeout: Optional[int] = None,
         stdin: Optional[str] = None,
     ) -> subprocess.CompletedProcess:
-        oc_cmd = " ".join(self.shell_quote(a) for a in ("oc",) + args)
-        full_cmd = f"KUBECONFIG={self.remote_kubeconfig} {oc_cmd}"
+        oc_cmd = " ".join(self.shell_quote(a) for a in (self.remote_oc_path,) + args)
+        full_cmd = f"KUBECONFIG={shlex.quote(self.remote_kubeconfig)} {oc_cmd}"
         result = ssh_cmd(
             self.host,
             self.user,

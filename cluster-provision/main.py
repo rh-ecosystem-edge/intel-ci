@@ -17,6 +17,7 @@ from config import ClusterConfig, get_kcli_params, load_cluster_config, print_co
 from delete import delete_cluster
 from deploy import deploy_cluster
 from params import update_version_to_latest_patch
+from shared.ssh import set_remote_sudo
 
 
 def _write_artifact(name: str, value: str) -> None:
@@ -48,6 +49,7 @@ def cmd_deploy(config: ClusterConfig, config_file: str) -> int:
         pci_devices=config.pci_devices,
         libvirt_pool_path=config.remote.libvirt_pool_path,
         min_free_space_gb=config.remote.min_free_space_gb,
+        prepare_host=config.remote.prepare_host,
     )
     if actual_version and actual_version != version:
         print(
@@ -67,6 +69,7 @@ def cmd_delete(config: ClusterConfig) -> int:
         remote_host=config.remote.host,
         remote_user=config.remote.user,
         ssh_key=config.remote.ssh_key_path,
+        cleanup_ssh_key=config.remote.cleanup_ssh_key,
     )
     return 0
 
@@ -116,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         config = load_cluster_config(args.config_file)
+        set_remote_sudo(config.remote.sudo)
         handler = COMMANDS[args.command]
         if args.command == "deploy":
             return handler(config, args.config_file)

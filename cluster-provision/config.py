@@ -21,6 +21,9 @@ class RemoteConfig:
     host: str | None = None
     user: str = "root"
     ssh_key_path: str | None = None
+    sudo: bool = False
+    prepare_host: bool = True
+    cleanup_ssh_key: bool = False
     libvirt_pool_path: str | None = None
     min_free_space_gb: float = DEFAULT_MIN_FREE_SPACE_GB
 
@@ -77,6 +80,14 @@ def _positive_int(value: Any, name: str, *, allow_zero: bool = False) -> int:
     return parsed
 
 
+def _parse_bool(value: Any, name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false")
+    return value
+
+
 def _parse_min_free_space_gb(value: Any) -> float:
     if value is None:
         return float(DEFAULT_MIN_FREE_SPACE_GB)
@@ -105,10 +116,22 @@ def parse_config(raw: dict[str, Any]) -> ClusterConfig:
     if not isinstance(remote_data, dict):
         raise ValueError("remote must be a YAML mapping")
     host = remote_data.get("host") or None
+    raw_ssh_key = remote_data.get("ssh_key_path")
+    ssh_key_path = _expand_path(raw_ssh_key)
+    if raw_ssh_key and not ssh_key_path:
+        raise ValueError(
+            "remote.ssh_key_path resolved to an empty path; export SSH_KEY_PATH "
+            "or provide a concrete path."
+        )
     remote = RemoteConfig(
         host=str(host) if host else None,
         user=str(remote_data.get("user", "root")),
-        ssh_key_path=_expand_path(remote_data.get("ssh_key_path")),
+        ssh_key_path=ssh_key_path,
+        sudo=_parse_bool(remote_data.get("sudo"), "remote.sudo", False),
+        prepare_host=_parse_bool(remote_data.get("prepare_host"), "remote.prepare_host", True),
+        cleanup_ssh_key=_parse_bool(
+            remote_data.get("cleanup_ssh_key"), "remote.cleanup_ssh_key", False
+        ),
         libvirt_pool_path=remote_data.get("libvirt_pool_path") or None,
         min_free_space_gb=_parse_min_free_space_gb(remote_data.get("min_free_space_gb")),
     )

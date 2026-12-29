@@ -5,6 +5,8 @@ Default topology is SNO (Single Node OpenShift): 1 control plane, 0 workers.
 """
 
 import shutil
+import hashlib
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -13,33 +15,94 @@ from typing import Any, Dict, List, Optional
 from common import DeployError, run
 from config import DEFAULT_MIN_FREE_SPACE_GB, get_cluster_topology_description
 from kcli_preflight import ensure_kcli_installed, ensure_pull_secret_exists, ensure_kcli_config
-from shared.oc_runner import OcRunner, LocalOcRunner, RemoteOcRunner, REMOTE_KUBECONFIG
+from shared.oc_runner import OcRunner, LocalOcRunner, RemoteOcRunner
 from vm import shutdown_vms, start_vms, fix_container_storage, attach_pci_devices, destroy_vm
 
 
+def _key_fingerprint(path: Path) -> Optional[str]:
+    result = subprocess.run(["ssh-keygen", "-lf", str(path)], capture_output=True, text=True, check=False)
+    fields = result.stdout.split()
+    return fields[1] if result.returncode == 0 and len(fields) >= 2 else None
+
+
+def ensure_ssh_public_key_path(private_key_path: str) -> str:
+    """Create or validate the public key next to the configured private key."""
+    private_key = Path(private_key_path).expanduser()
+    public_key = Path(f"{private_key}.pub")
+    if not private_key.is_file():
+        raise DeployError(f"Configured SSH private key not found: {private_key}")
+    if not public_key.is_file():
+        result = subprocess.run(
+            ["ssh-keygen", "-y", "-f", str(private_key)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            details = result.stderr.strip() or "ssh-keygen returned no public key"
+            raise DeployError(f"Could not derive public key from {private_key}: {details}")
+        try:
+            public_key.write_text(result.stdout.rstrip() + "\n", encoding="utf-8")
+            public_key.chmod(0o644)
+        except OSError as exc:
+            raise DeployError(
+                f"Could not write derived public key {public_key}; use a writable runtime copy of the private key."
+            ) from exc
+    private_fingerprint = _key_fingerprint(private_key)
+    public_fingerprint = _key_fingerprint(public_key)
+    if not private_fingerprint or private_fingerprint != public_fingerprint:
+        raise DeployError(
+            f"SSH public key {public_key} does not match private key {private_key}."
+        )
+    return str(public_key)
+
+
 def push_ssh_key_to_remote(host: str, user: str) -> None:
-    """Copy the CI runner's SSH private key to the remote host.
-
-    kcli injects the CI runner's public key into VMs, but the remote host
-    needs the matching private key to SSH into its own VMs.
-    """
+    """Copy or reuse the configured VM-access key on the remote host."""
     from shared.ssh import ssh_key_path, scp_cmd, ssh_cmd
+    from remote import get_remote_home
 
-    local_key = Path(ssh_key_path) if ssh_key_path else Path.home() / ".ssh" / "id_rsa"
-    if not local_key.exists():
+    local_key = Path(ssh_key_path).expanduser() if ssh_key_path else Path.home() / ".ssh" / "id_rsa"
+    if not local_key.is_file():
         print("  No SSH key to push — skipping.")
         return
 
-    print("Copying SSH key to remote host for VM access")
-    scp_cmd(str(local_key), f"{user}@{host}:/root/.ssh/id_rsa")
-    ssh_cmd(host, user, "chmod 600 /root/.ssh/id_rsa", check=False)
+    local_digest = hashlib.sha256(local_key.read_bytes()).hexdigest()
+    remote_home = get_remote_home(host, user)
+    remote_ssh_dir = f"{remote_home}/.ssh"
+    remote_key = f"{remote_ssh_dir}/{local_key.name}"
+    exists = ssh_cmd(
+        host, user,
+        f"test -e {shlex.quote(remote_key)} || test -e {shlex.quote(remote_key + '.pub')}",
+        check=False, as_user=True,
+    )
+    if exists.returncode == 0:
+        remote_digest = ssh_cmd(
+            host, user, f"sha256sum {shlex.quote(remote_key)}", check=False, as_user=True
+        )
+        fields = remote_digest.stdout.split()
+        if remote_digest.returncode == 0 and fields and fields[0] == local_digest:
+            print("  Remote VM-access key already matches; reusing it.")
+            return
+        raise DeployError(
+            f"A different remote SSH key already exists at {remote_key}. "
+            "Resolve that key conflict before deploying."
+        )
+
+    print(f"Copying SSH key to {user}@{host}:{remote_key} for VM access")
     ssh_cmd(
         host, user,
-        "ssh-keygen -y -f /root/.ssh/id_rsa > /root/.ssh/id_rsa.pub 2>/dev/null",
-        check=False,
+        f"mkdir -p {shlex.quote(remote_ssh_dir)} && chmod 700 {shlex.quote(remote_ssh_dir)}",
+        as_user=True,
     )
-
-
+    scp_cmd(str(local_key), f"{user}@{host}:{remote_key}")
+    ssh_cmd(host, user, f"chmod 600 {shlex.quote(remote_key)}", as_user=True)
+    ssh_cmd(
+        host, user,
+        f"ssh-keygen -y -f {shlex.quote(remote_key)} > {shlex.quote(remote_key + '.pub')} 2>/dev/null "
+        f"&& chmod 644 {shlex.quote(remote_key + '.pub')}",
+        as_user=True,
+    )
 def build_kcli_params(params: Dict[str, str]) -> List[str]:
     """
     Build kcli -P parameter arguments from params dict.
@@ -62,6 +125,7 @@ def deploy_cluster(
     pci_devices: Optional[List[str]],
     libvirt_pool_path: Optional[str] = None,
     min_free_space_gb: float = DEFAULT_MIN_FREE_SPACE_GB,
+    prepare_host: bool = True,
 ) -> str:
     """
     Main deployment flow, driven by the kcli parameters.
@@ -120,6 +184,7 @@ def deploy_cluster(
             pci_devices=pci_devices,
             libvirt_pool_path=libvirt_pool_path,
             min_free_space_gb=min_free_space_gb,
+            prepare_host=prepare_host,
         )
     else:
         return deploy_local(
@@ -214,6 +279,7 @@ def deploy_remote(
     pci_devices: Optional[List[str]] = None,
     libvirt_pool_path: Optional[str] = None,
     min_free_space_gb: float = DEFAULT_MIN_FREE_SPACE_GB,
+    prepare_host: bool = True,
 ) -> str:
     """Deploy OpenShift cluster on a remote libvirt host.
 
@@ -223,6 +289,7 @@ def deploy_remote(
         setup_remote_libvirt,
         ensure_host_pci_passthrough,
         configure_kcli_remote_client,
+        cleanup_remote_cluster_access,
         setup_remote_cluster_access,
         wait_for_cluster_ready,
         get_cluster_status,
@@ -234,6 +301,8 @@ def deploy_remote(
 
     if ssh_key:
         set_ssh_key_path(ssh_key)
+        params = dict(params)
+        params["pub_key"] = ensure_ssh_public_key_path(ssh_key)
         print(f"Using SSH key: {ssh_key}")
 
     print(f"\n{'='*60}")
@@ -251,10 +320,11 @@ def deploy_remote(
 
     # Step 1: Setup remote host (idempotent)
     print("Step 1: Setting up remote host...")
-    setup_remote_libvirt(
+    remote_oc_path = setup_remote_libvirt(
         remote_host, remote_user,
         libvirt_pool_path=libvirt_pool_path,
         min_free_space_gb=min_free_space_gb,
+        prepare_host=prepare_host,
     )
 
     # Step 1b: Ensure PCI passthrough is enabled on the host (may reboot)
@@ -266,8 +336,18 @@ def deploy_remote(
     print("\nStep 2: Configuring kcli client...")
     kcli_client = configure_kcli_remote_client(remote_host, remote_user)
 
+    print("\nStep 2b: Ensuring VM access key on the remote host...")
+    push_ssh_key_to_remote(remote_host, remote_user)
+
     # Step 3: Clean up any existing cluster
     print(f"\nStep 3: Cleaning up any existing cluster '{cluster_name}'...")
+    cleanup_remote_cluster_access(
+        remote_host,
+        remote_user,
+        cluster_name,
+        ssh_key=ssh_key,
+        cleanup_ssh_key=False,
+    )
     _destroy_stale_bootstraps(remote_host, remote_user, cluster_name)
     run(["kcli", "-C", kcli_client, "delete", "cluster", cluster_name, "--yes"], check=False)
     clusters_dir = Path.home() / ".kcli" / "clusters" / cluster_name
@@ -332,8 +412,6 @@ def deploy_remote(
     print("\nVMs on remote host:")
     run(["kcli", "-C", kcli_client, "list", "vm"], check=False)
 
-    push_ssh_key_to_remote(remote_host, remote_user)
-
     # Step 5b/5c: PCI attachment + container storage fix.
     # Both need the VM shut off. When PCI devices are requested the
     # attach_pci_devices helper already shuts down the VM, so we hook
@@ -345,16 +423,23 @@ def deploy_remote(
         attach_pci_devices(
             remote_host, remote_user, ctlplane_vm, pci_devices,
             pre_start_hook=lambda: fix_container_storage(
-                remote_host, remote_user, cluster_name, ctlplanes),
+                remote_host, remote_user, cluster_name, ctlplanes,
+                install_tools=prepare_host
+            ),
         )
     else:
         shutdown_vms(remote_host, remote_user, cluster_name, ctlplanes)
-        fix_container_storage(remote_host, remote_user, cluster_name, ctlplanes)
+        fix_container_storage(
+            remote_host, remote_user, cluster_name, ctlplanes,
+            install_tools=prepare_host,
+        )
         start_vms(remote_host, remote_user, cluster_name, ctlplanes)
 
     # Step 6: Setup remote cluster access
     print("\nStep 6: Setting up remote cluster access...")
-    setup_remote_cluster_access(remote_host, remote_user, cluster_name, api_ip, domain)
+    remote_kubeconfig = setup_remote_cluster_access(
+        remote_host, remote_user, cluster_name, api_ip, domain
+    )
 
     # Kill kcli process
     print("\nStopping kcli monitoring (we'll monitor via remote host)...")
@@ -366,13 +451,18 @@ def deploy_remote(
 
     # Step 7: Wait for cluster to be ready
     print(f"\nStep 7: Waiting for cluster to be ready...")
-    wait_for_cluster_ready(remote_host, remote_user, api_ip, wait_timeout)
+    wait_for_cluster_ready(
+        remote_host, remote_user, api_ip, wait_timeout,
+        kubeconfig_path=remote_kubeconfig, oc_path=remote_oc_path,
+    )
 
     # Final status
     print("\n" + "=" * 60)
     print("CLUSTER STATUS")
     print("=" * 60)
-    status = get_cluster_status(remote_host, remote_user)
+    status = get_cluster_status(
+        remote_host, remote_user, remote_kubeconfig, remote_oc_path
+    )
     print(status)
 
     print_access_instructions(
@@ -382,9 +472,13 @@ def deploy_remote(
         api_ip=api_ip,
         domain=domain,
         kcli_client=kcli_client,
+        remote_kubeconfig=remote_kubeconfig,
+        oc_path=remote_oc_path,
     )
 
-    oc = RemoteOcRunner(remote_host, remote_user, REMOTE_KUBECONFIG)
+    oc = RemoteOcRunner(
+        remote_host, remote_user, remote_kubeconfig, remote_oc_path
+    )
     actual_version = get_deployed_cluster_version(oc)
     print(f"\nDeployment completed successfully! (version: {actual_version})")
     return actual_version

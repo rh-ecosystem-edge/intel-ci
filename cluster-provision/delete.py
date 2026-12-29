@@ -16,6 +16,7 @@ def delete_cluster(
     remote_host: Optional[str] = None,
     remote_user: str = "root",
     ssh_key: Optional[str] = None,
+    cleanup_ssh_key: bool = False,
 ) -> None:
     """
     Delete the OpenShift cluster.
@@ -25,6 +26,7 @@ def delete_cluster(
         remote_host: Remote libvirt host (None for local deletion)
         remote_user: SSH user for remote host
         ssh_key: Path to SSH private key file (optional)
+        cleanup_ssh_key: Remove the matching remote key copy after cluster deletion.
     """
     ensure_kcli_installed()
 
@@ -33,7 +35,9 @@ def delete_cluster(
     print(f"Preparing to delete cluster: {cluster_name}")
 
     if remote_host:
-        _delete_remote(cluster_name, remote_host, remote_user, ssh_key)
+        _delete_remote(
+            cluster_name, remote_host, remote_user, ssh_key, cleanup_ssh_key
+        )
     else:
         _delete_local(cluster_name)
 
@@ -57,9 +61,16 @@ def _delete_remote(
     remote_host: str,
     remote_user: str,
     ssh_key: Optional[str] = None,
+    cleanup_ssh_key: bool = False,
 ) -> None:
     """Delete OpenShift cluster on a remote libvirt host."""
-    from remote import get_kcli_client_name, configure_kcli_remote_client, check_ssh_connectivity, set_ssh_key_path
+    from remote import (
+        check_ssh_connectivity,
+        cleanup_remote_cluster_access,
+        configure_kcli_remote_client,
+        get_kcli_client_name,
+        set_ssh_key_path,
+    )
 
     # Configure SSH key if provided
     if ssh_key:
@@ -98,5 +109,13 @@ def _delete_remote(
     if clusters_dir.is_dir():
         print(f"Removing cluster artifacts directory: {clusters_dir}")
         shutil.rmtree(clusters_dir)
+
+    cleanup_remote_cluster_access(
+        remote_host,
+        remote_user,
+        cluster_name,
+        ssh_key=ssh_key,
+        cleanup_ssh_key=cleanup_ssh_key,
+    )
 
     print(f"Cluster {cluster_name} deletion complete.")
