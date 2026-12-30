@@ -1,0 +1,19 @@
+# Local cluster configuration may contain secret paths and host details.
+cluster-config.yaml
+
+# Python and generated CI artifacts.
+__pycache__/
+*.py[cod]
+test-results/
+must-gather-output/
+.venv/
+
+# Local Codex context anchor
+/context-anchor.md
+
+# Local reference documents and working notes
+/Docs/
+
+# Local OpenShift tools
+/oc
+/openshift-install

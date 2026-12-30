@@ -1,0 +1,25 @@
+Intel CI — Final Improvements Notes
+===================================
+
+This file collects small caveats, edge cases, and deferred improvements found while working on intel-ci. Entries are observations for later review, not approval to change code.
+
+Build-context caveat
+--------------------
+
+The Intel repo has no .containerignore or .dockerignore, while Containerfile uses `COPY . .`. Podman uses .containerignore/.dockerignore to exclude build-context paths from COPY/ADD; .gitignore does not provide that filtering. Local ignored files and directories can therefore enter the image build context, including Docs/, context-anchor.md, .venv/, oc, openshift-install, and a local cluster-config.yaml if present. Add a carefully scoped .containerignore before distributing images so local-only material is excluded while required source files remain available.
+
+AMD CI comparison: on 2026-12-28, the public `rh-ecosystem-edge/amd-ci` main-branch root listing showed `.gitignore` but did not show `.containerignore` or `.dockerignore`. The local AMD checkout was unavailable and the remote Containerfile page could not be opened, so this check does not establish the state of other branches or whether the build command supplies an ignore file explicitly.
+
+Security weaknesses from the earlier static review
+---------------------------------------------------
+
+These findings were recorded during the earlier review. They are follow-up items, not a new complete security audit; recheck each against the exact revision before changing code.
+
+1. **SSH host identity is not verified.** `shared/ssh.py` and `ci/cluster-runtime.sh` disable strict host-key checking and discard known-host records. A connection can therefore accept an unexpected host key. Establish a trusted host-key source and verify it in CI.
+2. **The CI private key is copied to the remote Beaker account and loaded into an SSH agent.** The generated CI config enables removal of a matching remote key when cluster deletion succeeds, but the general config defaults cleanup off, and failed/aborted cleanup can leave the copy behind. Use a dedicated key and ensure cleanup/revocation paths cover failed jobs and agent lifetime.
+3. **Shell command construction needs an injection audit.** SSH helpers execute constructed command strings through a shell; configuration-derived host, user, path, and cluster values must be validated and quoted consistently. Earlier review found unsafe interpolation patterns; some paths have since been quoted, so recheck current call sites.
+4. **Cluster names need strict validation before filesystem cleanup.** The earlier review found `cluster_name` used in kcli artifact paths without a sufficiently narrow allowlist. Reject path separators and traversal components before any filesystem operation.
+5. **Remote kubeadmin password copy needs lifecycle coverage.** Deployment no longer prints the password; it copies the file to the remote SSH account with mode `0600` for interactive debugging, and `cluster-delete` removes it. Ensure the Prow post step always attempts deletion so a failed or cancelled job does not leave the credential on the leased host.
+6. **Temporary-file handling in privileged remote commands needs review.** Earlier review flagged predictable `/tmp` paths and privileged shell operations. Use securely created, permission-restricted temporary paths and verify cleanup on success and failure.
+7. **Image/package supply-chain checks are uneven.** The CentOS Stream repo entries set `gpgcheck=0`, the `operator-sdk` download has no checksum verification, base images use mutable tags, and Python requirements use lower bounds rather than full pins. Helm is checksum-verified. Add signature/checksum or lockfile controls appropriate to each dependency.
+8. **The image makes the entire source tree world-writable.** `Containerfile` runs `chmod 777 /root/intel-ci -R` to support arbitrary OpenShift UIDs. Narrow this to writable artifact/cache directories and use group permissions or another UID-compatible layout for source files.

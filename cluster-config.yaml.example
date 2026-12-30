@@ -1,0 +1,49 @@
+# Generic kcli cluster configuration for Intel CI.
+# Copy to cluster-config.yaml and provide the pull secret and SSH key paths.
+# This example targets b70, which has a preconfigured default libvirt network and storage pool.
+# OpenShift 4.22 is major.minor; deploy resolves the latest patch in the channel.
+ocp_version: "4.22"
+version_channel: stable
+
+# Provide a pull secret file at this path; CI should mount it from a secret.
+pull_secret_path: "${PULL_SECRET_PATH}"
+
+cluster_name: intel-ci
+# Intel CI cluster domain.
+domain: intel-ci.com
+ctlplanes: 1
+workers: 0
+
+# Example SNO sizing only; adjust for the Beaker machine and intended workload.
+ctlplane:
+  numcpus: 8
+  memory: 32768
+worker:
+  numcpus: 4
+  memory: 16384
+disk_size: 120
+
+# Beaker default libvirt NAT network. Reserve .253 outside its DHCP pool before use.
+network: default
+api_ip: "192.168.122.253"
+
+# This PoC targets b70. Set host: null for local kcli.
+remote:
+  host: intel-arc-pro-b70.khw.eng.rdu2.dc.redhat.com
+  # Use the Beaker account; sudo handles host-level operations.
+  user: eylevy
+  sudo: true
+  # The default libvirt network and storage pool are already configured.
+  prepare_host: false
+  # Set true only for a dedicated CI key that should be removed after deletion.
+  cleanup_ssh_key: false
+  # Export SSH_KEY_PATH to the local private key path before running.
+  ssh_key_path: "${SSH_KEY_PATH}"
+  # Optional overrides for libvirt storage setup:
+  # libvirt_pool_path: /var/lib/libvirt/images
+  # min_free_space_gb: 100
+
+# B70 host PF used by the validated GPU PoC. Set [] for cluster-only bring-up.
+pci_devices:
+  - "0000:54:00.0"
+wait_timeout: 3600
